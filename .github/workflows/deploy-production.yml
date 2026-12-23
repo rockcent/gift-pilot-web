@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Platform pin check
         run: node ./scripts/check-platform-deps-local.mjs
@@ -31,11 +31,96 @@ jobs:
       - name: Sensitive scan
         run: node ./scripts/check-no-sensitive.mjs
 
+      - name: Deploy workflow static check
+        run: node ./scripts/check-deploy-workflow.mjs
+
       - name: Smoke (10 user + 8 admin + 6 AI labels + §6.8 admin ban)
         run: node ./scripts/smoke-web.mjs
 
-      - name: "Install deps (npm install, not npm ci — @rockcent/platform is optional, optional fail must be WARN not abort)"
-        run: npm install --no-audit --no-fund --legacy-peer-deps
+      - name: Configure private @rockcent/platform SSH auth (fail-closed)
+        env:
+          ROCKCENT_PLATFORM_SSH_KEY: ${{ secrets.ROCKCENT_PLATFORM_SSH_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ROCKCENT_PLATFORM_SSH_KEY:-}" ]; then
+            echo "::error::[fail-closed] Missing ROCKCENT_PLATFORM_SSH_KEY secret (dry_run=${DRY_RUN:-false}). Private @rockcent/platform dependency is required; fallback or skipping private deps is forbidden."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$ROCKCENT_PLATFORM_SSH_KEY" > ~/.ssh/rockcent_platform
+          if ! grep -q 'BEGIN .*PRIVATE KEY' ~/.ssh/rockcent_platform; then
+            printf '%s' "$ROCKCENT_PLATFORM_SSH_KEY" | base64 -d > ~/.ssh/rockcent_platform 2>/dev/null \
+              || { echo "::error::[fail-closed] ROCKCENT_PLATFORM_SSH_KEY is neither a valid private key nor base64-encoded private key (dry_run=${DRY_RUN:-false})."; rm -f ~/.ssh/rockcent_platform; exit 1; }
+          fi
+          if ! grep -q 'BEGIN .*PRIVATE KEY' ~/.ssh/rockcent_platform; then
+            echo "::error::[fail-closed] Failed to materialize valid private key from ROCKCENT_PLATFORM_SSH_KEY (dry_run=${DRY_RUN:-false})."
+            rm -f ~/.ssh/rockcent_platform
+            exit 1
+          fi
+          chmod 600 ~/.ssh/rockcent_platform
+          ssh-keyscan -T 10 -t rsa,ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          if [ ! -s ~/.ssh/known_hosts ]; then
+            echo "::error::[fail-closed] Failed to fetch github.com SSH host keys (dry_run=${DRY_RUN:-false})."
+            rm -f ~/.ssh/rockcent_platform
+            exit 1
+          fi
+          chmod 644 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'EOF'
+          Host github.com
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/rockcent_platform
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile ~/.ssh/known_hosts
+          EOF
+          chmod 600 ~/.ssh/config
+          git config --global --unset-all url."ssh://git@github.com/rockcent/rockcent-platform.git".insteadOf || true
+          git config --global url."ssh://git@github.com/rockcent/rockcent-platform.git".insteadOf "https://github.com/rockcent/rockcent-platform.git"
+          git config --global --add url."ssh://git@github.com/rockcent/rockcent-platform.git".insteadOf "git+https://github.com/rockcent/rockcent-platform.git"
+
+      - name: Install deps (strict, private @rockcent/platform required)
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-save --legacy-peer-deps --ignore-scripts
+          if [ ! -f node_modules/@rockcent/platform/package.json ]; then
+            echo "::error::[fail-closed] Required private dependency @rockcent/platform was not installed."
+            exit 1
+          fi
+          if [ ! -f node_modules/@rockcent/platform/packages/web-client/dist/index.js ]; then
+            # @rockcent/platform@v1.20.0 hits a known npm 10 double-prepare tsbuildinfo bug
+            # (fixed upstream in rockcent-platform commit 7a2dd76). Build dist/ once from
+            # the exact pinned ref via the configured read-only SSH auth without touching prod pin.
+            PLATFORM_SPEC=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).dependencies['@rockcent/platform']")
+            PLATFORM_URL="${PLATFORM_SPEC#git+}"
+            PLATFORM_REPO="${PLATFORM_URL%%#*}"
+            PLATFORM_REF="${PLATFORM_URL#*#}"
+            PLATFORM_TMP="${RUNNER_TEMP:-/tmp}/rockcent-platform-build"
+            rm -rf "$PLATFORM_TMP"
+            git clone --depth 1 --branch "$PLATFORM_REF" "$PLATFORM_REPO" "$PLATFORM_TMP"
+            (
+              cd "$PLATFORM_TMP"
+              npm install --no-audit --no-fund --ignore-scripts
+              npm run build --workspace=@rockcent/core
+              npm run build --workspace=@rockcent/web-client
+            )
+            for pkg_dir in "$PLATFORM_TMP"/packages/*; do
+              [ -d "$pkg_dir/dist" ] || continue
+              pkg_name=$(basename "$pkg_dir")
+              mkdir -p "node_modules/@rockcent/platform/packages/$pkg_name"
+              cp -R "$pkg_dir/dist" "node_modules/@rockcent/platform/packages/$pkg_name/dist"
+            done
+            rm -rf "$PLATFORM_TMP"
+          fi
+          if [ ! -f node_modules/@rockcent/platform/packages/web-client/dist/index.js ] || [ ! -f node_modules/@rockcent/platform/packages/web-client/dist/index.d.ts ]; then
+            echo "::error::[fail-closed] Required @rockcent/platform/web-client dist artifacts missing after install."
+            exit 1
+          fi
+
+      - name: Cleanup private @rockcent/platform SSH key
+        if: always()
+        run: rm -f ~/.ssh/rockcent_platform
 
       - name: Build
         run: npm run build
@@ -68,10 +153,25 @@ jobs:
           REMOTE_USER: rockops
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          mkdir -p ~/.ssh
-          echo "$SSH_KEY" > ~/.ssh/id_ed25519_rockcent_root
+          set -euo pipefail
+          if [ -z "${SSH_KEY:-}" ] || [ -z "${REMOTE_HOST:-}" ]; then
+            echo "::error::[fail-closed] Missing ALIYUN_SSH_KEY or ALIYUN_HOST secret (dry_run=${DRY_RUN:-false})."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519_rockcent_root
+          if ! grep -q 'BEGIN .*PRIVATE KEY' ~/.ssh/id_ed25519_rockcent_root; then
+            printf '%s' "$SSH_KEY" | base64 -d > ~/.ssh/id_ed25519_rockcent_root 2>/dev/null \
+              || { echo "::error::[fail-closed] ALIYUN_SSH_KEY is neither a valid private key nor base64-encoded private key (dry_run=${DRY_RUN:-false})."; rm -f ~/.ssh/id_ed25519_rockcent_root; exit 1; }
+          fi
+          if ! grep -q 'BEGIN .*PRIVATE KEY' ~/.ssh/id_ed25519_rockcent_root; then
+            echo "::error::[fail-closed] Failed to materialize valid private key from ALIYUN_SSH_KEY (dry_run=${DRY_RUN:-false})."
+            rm -f ~/.ssh/id_ed25519_rockcent_root
+            exit 1
+          fi
           chmod 600 ~/.ssh/id_ed25519_rockcent_root
-          ssh-keyscan -H "$REMOTE_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -T 10 -H "$REMOTE_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          touch dist/index.html
 
           if [ "$DRY_RUN" = "true" ]; then
             RSYNC_DRY_RUN=1 bash scripts/deploy-production.sh
@@ -79,8 +179,12 @@ jobs:
             bash scripts/deploy-production.sh
           fi
 
+      - name: Cleanup deploy SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_ed25519_rockcent_root
+
       - name: Public smoke
-        if: env.DRY_RUN != 'true'
+        if: inputs.dry_run != 'true'
         run: |
           sleep 3
           curl -sI -m 15 https://gift.rockcent.com/ | head -3
@@ -92,5 +196,6 @@ jobs:
           [ -n "$ASSET" ] && curl -sI -m 15 "https://gift.rockcent.com/$ASSET" | head -3
 
 # 必填 GitHub Secrets（在 rockcent/gift-pilot-web 仓库 Settings → Secrets）：
+# - ROCKCENT_PLATFORM_SSH_KEY: rockcent/rockcent-platform 只读 deploy key 私钥
 # - ALIYUN_SSH_KEY: rockops 用户私钥全文（含 BEGIN/END 行）
 # - ALIYUN_HOST: 8.138.150.206

@@ -14,13 +14,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Check platform pin
         run: node ./scripts/check-platform-deps-local.mjs
 
       - name: Sensitive scan
         run: node ./scripts/check-no-sensitive.mjs
+
+      - name: Check deploy workflow
+        run: |
+          node ./scripts/check-deploy-workflow.mjs
+          node --test ./scripts/test-deploy-workflow.mjs
 
       - name: Smoke (10 user + 8 admin + 6 AI labels + §6.8 admin ban)
         run: node ./scripts/smoke-web.mjs
