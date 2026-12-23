@@ -83,9 +83,38 @@ jobs:
       - name: Install deps (strict, private @rockcent/platform required)
         run: |
           set -euo pipefail
-          npm install --no-audit --no-fund --no-save --legacy-peer-deps
+          npm install --no-audit --no-fund --no-save --legacy-peer-deps --ignore-scripts
           if [ ! -f node_modules/@rockcent/platform/package.json ]; then
             echo "::error::[fail-closed] Required private dependency @rockcent/platform was not installed."
+            exit 1
+          fi
+          if [ ! -f node_modules/@rockcent/platform/packages/web-client/dist/index.js ]; then
+            # @rockcent/platform@v1.20.0 hits a known npm 10 double-prepare tsbuildinfo bug
+            # (fixed upstream in rockcent-platform commit 7a2dd76). Build dist/ once from
+            # the exact pinned ref via the configured read-only SSH auth without touching prod pin.
+            PLATFORM_SPEC=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).dependencies['@rockcent/platform']")
+            PLATFORM_URL="${PLATFORM_SPEC#git+}"
+            PLATFORM_REPO="${PLATFORM_URL%%#*}"
+            PLATFORM_REF="${PLATFORM_URL#*#}"
+            PLATFORM_TMP="${RUNNER_TEMP:-/tmp}/rockcent-platform-build"
+            rm -rf "$PLATFORM_TMP"
+            git clone --depth 1 --branch "$PLATFORM_REF" "$PLATFORM_REPO" "$PLATFORM_TMP"
+            (
+              cd "$PLATFORM_TMP"
+              npm install --no-audit --no-fund --ignore-scripts
+              npm run build --workspace=@rockcent/core
+              npm run build --workspace=@rockcent/web-client
+            )
+            for pkg_dir in "$PLATFORM_TMP"/packages/*; do
+              [ -d "$pkg_dir/dist" ] || continue
+              pkg_name=$(basename "$pkg_dir")
+              mkdir -p "node_modules/@rockcent/platform/packages/$pkg_name"
+              cp -R "$pkg_dir/dist" "node_modules/@rockcent/platform/packages/$pkg_name/dist"
+            done
+            rm -rf "$PLATFORM_TMP"
+          fi
+          if [ ! -f node_modules/@rockcent/platform/packages/web-client/dist/index.js ] || [ ! -f node_modules/@rockcent/platform/packages/web-client/dist/index.d.ts ]; then
+            echo "::error::[fail-closed] Required @rockcent/platform/web-client dist artifacts missing after install."
             exit 1
           fi
 

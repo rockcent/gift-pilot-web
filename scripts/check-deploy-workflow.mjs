@@ -148,9 +148,10 @@ const installRun = String(installStep?.run || '');
 check(
   !/optional fail must be WARN|@rockcent\/platform is optional/i.test(installName + '\n' + installRun) &&
     installRun.includes('node_modules/@rockcent/platform/package.json') &&
+    installRun.includes('node_modules/@rockcent/platform/packages/web-client/dist/index.js') &&
     installRun.includes('exit 1'),
-  'dependency install enforces @rockcent/platform presence (no optional fallback/skip)',
-  'install step must verify node_modules/@rockcent/platform/package.json and forbid optional fallback'
+  'dependency install enforces @rockcent/platform package and dist presence (no optional fallback/skip)',
+  'install step must verify @rockcent/platform package.json + web-client dist and forbid optional fallback'
 );
 
 const preflightNeeds = Array.isArray(deploy?.needs) ? deploy.needs : [deploy?.needs];
